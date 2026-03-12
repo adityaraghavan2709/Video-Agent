@@ -1,0 +1,34 @@
+# Virtual environment
+vastra/
+venv/
+.venv/
+env/
+
+# Videos and media
+test_videos/
+*.mp4
+*.avi
+*.mov
+
+# Logs
+logs/
+
+# Generated files
+agent_diagram.png
+descriptions.json
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Environment / secrets
+.env
+.env.*
+*.env
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
