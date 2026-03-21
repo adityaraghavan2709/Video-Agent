@@ -1,25 +1,26 @@
-# VASTRA Agent — Cost-Aware Video Retrieval
+# VASTRA — Cost-Aware Video Retrieval Agent
 
-VASTRA is a cost-aware video retrieval agent built with LangGraph. Given a natural language query, it retrieves the top-k most relevant videos from a dataset by combining embedding similarity search, LLM reasoning, and two escalating analysis tools.
+VASTRA is a video retrieval agent built with LangGraph. Given a natural language query, it retrieves the top-5 most relevant videos from a dataset by combining embedding similarity search with a 3-node agent that selects and runs analysis tools.
 
 ---
 
 ## Project Structure
 
 ```
-VASTRA Agent/
+VASTRA AgentV3/
 ├── agent/
 │   ├── __init__.py          # Exports retrieval_agent, AgentState, VideoCandidate
 │   ├── state.py             # AgentState TypedDict + VideoCandidate dataclass
-│   ├── graph.py             # LangGraph graph definition and routing logic
-│   ├── nodes.py             # All 5 node functions + score fusion
-│   └── tools.py             # Tool 1 (VLM) + Tool 2 (AST) implementations
+│   ├── graph.py             # LangGraph graph definition + tool registry
+│   ├── nodes.py             # 3 node functions: tool_selector, tool_executor, re_ranker
+│   ├── tools.py             # All 4 tool implementations + cost tracking
+│   ├── tool.py              # Tool + ToolCard dataclasses
+│   └── tool_registry.py     # ToolRegistry — stores and tracks tools
 ├── test_videos/             # .mp4 video files
 ├── descriptions.json        # Pre-computed ~200-word descriptions per video
 ├── logs/                    # Per-run output logs (auto-created)
-├── generate_descriptions.py # Script to generate descriptions.json via Gemini
-├── search.py                # Entry point — runs a query and returns top-k
-├── ERRORS_AND_UPDATES.md    # Error history and fixes
+├── generate_descriptions.py # One-time script to generate descriptions.json
+├── search.py                # Entry point — runs a query and returns top-5
 └── README.md                # This file
 ```
 
@@ -33,33 +34,26 @@ VASTRA Agent/
 User Query
     │
     ▼
-Embedding Similarity Search  (sentence-transformers/all-minilm-l6-v2 via OpenRouter)
-    │  → top 20 candidate videos with descriptions
+Embedding Similarity Search   (all-minilm-l6-v2 via OpenRouter)
+    │  embeds query + all video descriptions
+    │  returns top-20 candidates by cosine similarity
     ▼
-┌─────────────────────────────────────────────────────┐
-│                   LangGraph Agent                   │
-│                                                     │
-│  query_analyzer                                     │
-│      │ scores all 20 descriptions vs query          │
-│      │ detects if query is audio-related            │
-│      ▼                                              │
-│  [router]                                           │
-│      ├── top-k already confident? → finalize        │
-│      └── uncertain videos exist?  → tool_planner    │
-│                                        │            │
-│                                        ▼            │
-│                                   tool_planner      │
-│                                        │            │
-│                                        ▼            │
-│                                   tool_executor     │
-│                                    (with escalation)│
-│                                        │            │
-│                                        ▼            │
-│                                    re_ranker        │
-│                                        │            │
-└────────────────────────────────────────┼────────────┘
-                                         ▼
-                                      Top-K Results + Cost + Time
+┌──────────────────────────────────────────────┐
+│               LangGraph Agent                │
+│                                              │
+│  tool_selector                               │
+│      │  embeds query + 4 tool descriptions   │
+│      │  picks top-2 tools by similarity      │
+│      ▼                                       │
+│  tool_executor                               │
+│      │  runs 2 tools × 20 candidates         │
+│      │  candidate score = max(tool scores)   │
+│      ▼                                       │
+│  re_ranker                                   │
+│      │  sorts by score, returns top-5        │
+└──────────────────────┬───────────────────────┘
+                       ▼
+               Top-5 Results + Total Cost + Time
 ```
 
 ---
@@ -68,163 +62,110 @@ Embedding Similarity Search  (sentence-transformers/all-minilm-l6-v2 via OpenRou
 
 ### state.py
 
-**`VideoCandidate`** — dataclass representing a single video:
+**`VideoCandidate`** — dataclass for a single video:
 - `video_id` — filename stem (e.g. `c131_4`)
 - `video_path` — path to the `.mp4` file
 - `description` — pre-computed ~200-word text description
-- `similarity_score` — cosine similarity from embedding search (preserved for display)
-- `confidence` — agent-assigned relevance score (updated through pipeline; becomes fused score after re_ranker)
-- `tool_results` — dict of tool outputs: `{"audio": {...}, "vlm": {...}}`
+- `similarity_score` — cosine similarity from the initial embedding search
+- `confidence` — final score after tools run (max across all tool scores)
+- `tool_results` — dict of tool outputs: `{"audio": {...}, "yolo": {...}, ...}`
 
-**`AgentState`** — LangGraph state TypedDict carrying all data between nodes:
-`query`, `top_k`, `candidates`, `is_audio_query`, `tool_plan`, `results`, `total_cost`
-
----
-
-### Node 1: query_analyzer
-
-Sends all 20 candidate descriptions + the query to the reasoning LLM in a single call. Returns:
-- `confidence` per video (0–1): how well the description matches the query
-- `is_audio_query`: whether the query implies specific sounds. Includes:
-  - Explicit sound words ("barking", "music", "speech")
-  - Objects with distinctive sounds ("vacuum cleaner", "engine", "alarm")
-  - Characteristic environments ("construction site", "concert")
-  - When in doubt → `true` (audio tool is cheaper than VLM)
-
-Prints a confidence bar chart for all candidates showing which cleared the threshold.
-
-**Routing after this node:**
-- If ≥ top-k videos already have `confidence >= 0.75` → skip all tools → `finalize`
-- Otherwise → `tool_planner`
+**`AgentState`** — LangGraph state TypedDict passed between nodes:
+`query`, `top_k`, `candidates`, `tool_registry`, `selected_tools`, `results`, `total_cost`
 
 ---
 
-### Node 2: tool_planner
+### Node 1: tool_selector
 
-For each video below the 0.75 confidence threshold, the LLM decides the minimum tool needed:
-- Audio query → assign `["audio"]` ($0.001)
-- Visual ambiguity only → assign `["vlm"]` ($0.02)
-- Description clearly resolves relevance (either way) → assign `[]`
+Selects the best 2 tools for the query using **embedding similarity** — no LLM call.
 
-The planner does **not** assign `["audio", "vlm"]` together — escalation from audio to VLM is handled automatically by the executor. `[]` means *"the description is sufficient to make a decision"* — this includes clearly irrelevant videos where running any tool would waste money.
+1. Embeds the query and all 4 tool description strings in one batch call
+2. Ranks tools by cosine similarity to the query
+3. Selects the top-2
 
----
-
-### Node 3: tool_executor
-
-Runs tools with **escalation logic** per video using a `run_vlm` flag:
-
-```
-run_vlm = ("vlm" in plan)
-
-1. If "audio" in plan:
-   ├── run audio AST + LLM relevance judgement
-   ├── audio confidence >= 0.8 → continue (skip VLM)  ✓
-   └── audio confidence <  0.8 → set run_vlm = True
-
-2. If run_vlm:
-   └── run VLM
-```
-
-Each tool call prints its elapsed time. Each video prints its total elapsed time.
-
-**Tool 1 — Audio AST** (`call_audio_ast`):
-- Extracts audio waveform from the video using torchaudio
-- Runs `MIT/ast-finetuned-audioset-10-10-0.4593` locally to classify audio into top-10 AudioSet labels with confidence scores
-- The raw labels are passed to the reasoning LLM which returns a `match_score`: probability (0=definitely not, 1=definitely yes) that the audio matches the query
-- Returns: `top_labels`, `match_score` (0–1), `reason`
-- Cost: ~$0.001 (local inference)
-
-**Tool 2 — VLM via OpenRouter** (`call_vlm_openrouter`):
-- Extracts 16 evenly-spaced frames from the video using OpenCV
-- Sends frames as base64 JPEG images to `google/gemini-2.5-flash` via OpenRouter
-- Asks for `match_score` explicitly defined as *"probability 0=definitely not, 1=definitely yes"*
-- Returns: `analysis`, `match_score` (0–1)
-- Cost: ~$0.02 per video
+The tool descriptions are written to describe what each tool is good at (audio sounds, visual scenes, objects, etc.), so the query naturally matches relevant tools.
 
 ---
 
-### Score Fusion (`_fuse_score`)
+### Node 2: tool_executor
 
-After tools run, each candidate gets a deterministic fused score before the re-ranker:
+Runs both selected tools on every one of the 20 candidates.
 
-| Tools run | Formula |
-|---|---|
-| None | `1.0 × desc` |
-| Audio only | `0.3 × desc + 0.7 × audio_score` |
-| VLM only | `0.3 × desc + 0.7 × vlm_score` |
-| Both | `0.3 × desc + 0.3 × audio_score + 0.4 × vlm_score` |
+- Each tool returns a `match_score` (0–1) and a `cost`
+- `candidate.confidence` = `max(match_score across tools)`
+- `total_cost` accumulates the cost of every tool call
 
-Description contributes 30% when tools ran (weakest signal — pre-computed, not query-specific). VLM gets the highest weight (40%) as the most reliable and expensive signal.
-
-Both `audio_score` and `vlm_score` are direct match probabilities (0=no match, 1=full match) — used as-is with no flipping or hard caps.
+No escalation logic — all selected tools always run on all candidates.
 
 ---
 
-### Node 4: re_ranker
+### Node 3: re_ranker
 
-1. Computes fused scores for all candidates via `_fuse_score`
-2. Prints a score breakdown table: `desc | audio | vlm | fused | tools_ran` per candidate
-3. Sends candidates (pre-sorted by fused score) to the LLM for final ordering
-4. LLM role is narrow: only swap adjacent candidates if VLM analysis clearly contradicts the ordering
-5. Falls back to fused score sort if LLM returns empty or malformed JSON
+Pure score sort — no API calls.
 
----
-
-### Node 5: finalize
-
-Fast path — used when `query_analyzer` already found enough confident candidates. Sorts by confidence and returns top-k with no tool calls and zero tool cost.
+1. Sorts all 20 candidates by `confidence` descending
+2. Prints a score breakdown table showing each tool's score per video
+3. Returns the top-5
 
 ---
 
-## Verbose Output
+## The 4 Tools
 
-Every run prints a full trace:
+### Tool 1: Audio AST (`audio`)
+- Extracts audio from the video using torchaudio
+- Runs `MIT/ast-finetuned-audioset-10-10-0.4593` **locally** to classify audio into AudioSet labels
+- Passes the top-5 labels to `gemini-2.5-flash-lite` via OpenRouter to judge relevance to the query
+- Returns: `match_score`, `reason`, `top_labels`
+- Cost: local inference (~$0.0001) + actual LLM token cost
 
-```
-[query_analyzer] Confidence scores per video:
-  c153_27                0.92  ████████████████████ ✓
-  c131_4                 0.61  ████████████         ?
+### Tool 2: Gemini VLM (`vlm_gemini`)
+- Extracts 16 evenly-spaced frames using OpenCV
+- Sends frames as base64 JPEGs to `google/gemini-2.5-flash` via OpenRouter
+- Returns: `match_score`, `analysis`
+- Cost: billed by actual token usage ($0.30/1M input, $2.50/1M output)
 
-[tool_planner] Tool assignments:
-  c131_4             → [audio]
-  c137_9             → [vlm]
+### Tool 3: Qwen VLM (`vlm_qwen`)
+- Extracts 8 evenly-spaced frames using OpenCV
+- Sends frames as base64 JPEGs to `qwen/qwen3.5-flash-02-23` via OpenRouter
+- Cheaper and faster alternative to Gemini VLM
+- Returns: `match_score`, `analysis`
+- Cost: billed by actual token usage ($0.065/1M input, $0.26/1M output)
 
-[tool_executor] c131_4 — plan: ['audio']
-  → audio AST ... match_score=0.10  cost=$0.001  time=3.2s
-  ~ audio inconclusive (0.10) — escalating to VLM
-  → VLM analysis ... match_score=0.81  cost=$0.020  time=6.4s
-  [video total: 11.1s]
+### Tool 4: YOLO Object Detector (`yolo`)
+- Runs YOLOv8 Nano **locally** on 8 frames to detect objects (80+ classes)
+- Passes detected object counts to `gemini-2.5-flash-lite` to judge relevance to the query
+- Returns: `match_score`, `reason`, `objects_detected`, `object_counts`
+- Cost: local inference (~$0.00005) + actual LLM token cost
 
-[re_ranker] Score breakdown:
-  video_id                desc   audio    vlm   fused  tools
-  c153_27                 0.65    —       0.81  0.760  [vlm]
-  c131_4                  0.61   0.10    0.81  0.534  [audio/vlm]
+---
 
-Total time    : 24.3s
-Total tool cost: $0.0420
-```
+## Cost Tracking
 
-All output is simultaneously saved to `logs/<timestamp>_<query>.txt`.
+All costs are computed from **actual token usage** returned by the API — no flat-rate estimates.
+
+| API call | Model | Pricing |
+|---|---|---|
+| Initial embedding search | `all-minilm-l6-v2` | $0.005/1M input tokens |
+| Tool selection embedding | `all-minilm-l6-v2` | $0.005/1M input tokens |
+| Audio/YOLO LLM judgment | `gemini-2.5-flash-lite` | $0.10/1M in, $0.40/1M out |
+| Qwen VLM | `qwen3.5-flash-02-23` | $0.065/1M in, $0.26/1M out |
+| Gemini VLM | `gemini-2.5-flash` | $0.30/1M in, $2.50/1M out |
+| Local tools (YOLO, Audio AST) | — | Fixed estimate for compute |
+
+`total_cost` in the final state includes every API call made during the run.
 
 ---
 
 ## Pre-computed Descriptions
 
-`descriptions.json` was generated by `generate_descriptions.py` which sends full video files (base64-encoded) to `google/gemini-2.5-flash` via OpenRouter and asks for a ~200-word description covering visual content, actions, setting, and audio. Saves after each video so it can resume if interrupted. This is a one-time offline step.
-
----
-
-## Reasoning Model
-
-All text reasoning (query analysis, tool planning, audio relevance judgement, re-ranking) uses `google/gemini-2.5-flash-lite` via OpenRouter. It is cheap and fast for structured JSON tasks.
+`descriptions.json` was generated once by `generate_descriptions.py`, which sends each full video (base64-encoded) to `google/gemini-2.5-flash` and asks for a ~200-word description covering visual content, actions, setting, and audio. The file is gitignored and must be generated locally before running searches.
 
 ---
 
 ## Running
 
 ```bash
-cd "VASTRA Agent"
+cd "VASTRA AgentV3"
 source vastra/bin/activate
 export OPENROUTER_API_KEY=your_key
 
@@ -235,59 +176,77 @@ python generate_descriptions.py
 python search.py "a person sneezing"
 python search.py "someone running a vacuum cleaner"
 python search.py "person laughing audibly while watching TV"
+
+# Run all 4 ground-truth queries and compute mAP@5
+python search.py --evaluate
 ```
 
 ---
 
-## Cost Model
+## Verbose Output
 
-| Operation | Cost |
-|---|---|
-| Embedding search (21 texts) | ~$0.0001 |
-| query_analyzer LLM call | ~$0.001 |
-| tool_planner LLM call | ~$0.001 |
-| Audio AST per video (local) | ~$0.001 |
-| Audio relevance LLM call | ~$0.001 |
-| VLM (Gemini 2.5 Flash) per video | ~$0.020 |
-| re_ranker LLM call | ~$0.001 |
+Every run prints a full trace to stdout and saves it to `logs/<timestamp>_<query>.txt`:
 
-A typical run where 5 videos need audio + VLM costs ~$0.11. A run where descriptions alone are sufficient costs ~$0.003.
+```
+Embedding similarity search over N videos...
+Top 20 candidates by similarity:
+   1. c153_27  sim=0.712
+   2. c131_4   sim=0.681
+   ...
+
+[tool_selector] Tool similarities:
+  audio           sim=0.8341 ✓
+  vlm_gemini      sim=0.6120 ✓
+  yolo            sim=0.5803
+  vlm_qwen        sim=0.5541
+[tool_selector] Selected 2 tools: ['audio', 'vlm_gemini']
+
+[tool_executor] Running ['audio', 'vlm_gemini'] on 20 candidates
+  c153_27
+    audio ...  score=0.91  cost=$0.00013  (4.8s)
+    vlm_gemini ...  score=0.95  cost=$0.00312  (7.1s)
+    → final_score=0.95  tools=['audio', 'vlm_gemini']  (12.1s)
+  ...
+
+[tool_executor] Total cost so far: $0.07421
+
+[re_ranker] Score breakdown:
+       video_id            audio  vlm_gemini    best
+  c153_27                   0.91        0.95    0.95
+  c153_6                    0.88        0.92    0.92
+  ...
+
+Total cost: $0.07423
+Total time: 142.3s
+```
 
 ---
 
 ## Configuration
 
+| Constant | File | Default | Description |
+|---|---|---|---|
+| `TOP_CANDIDATES` | `search.py` | `20` | Candidate pool from similarity search |
+| `TOP_K` | `search.py` | `5` | Final results to return |
+| `TOP_K_TOOLS` | `nodes.py` | `2` | Number of tools selected per query |
+| `EMBED_MODEL` | `search.py`, `nodes.py` | `sentence-transformers/all-minilm-l6-v2` | Embedding model |
+
 ---
 
 ## Evaluation — mAP@5
 
-### What is mAP?
+**AP (Average Precision)** measures both whether relevant videos were found and whether they were ranked highly. For each relevant video retrieved, compute precision at that rank (hits so far ÷ rank), then average. **mAP** = mean AP across all queries.
 
-**AP (Average Precision)** for a single query measures both whether relevant videos were found *and* whether they were ranked highly.
+### Ground Truth Queries
 
-For each relevant video retrieved, compute precision at that rank (hits so far ÷ rank position), then average across all relevant videos retrieved:
+| Query | Relevant prefix |
+|---|---|
+| A person is sneezing | `c153` |
+| A person pushing a running vacuum cleaner | `c137` |
+| A person laughing audibly while watching TV | `c131` |
+| Water streaming from a faucet into a sink | `c121_c139` |
 
-```
-Sneezing query — relevant = any video with prefix c153
-
-rank 1: c153_27  ✓  hits=1  P@1 = 1/1 = 1.000
-rank 2: c153_6   ✓  hits=2  P@2 = 2/2 = 1.000
-rank 3: c137_48  ✗  (irrelevant — no precision recorded)
-rank 4: c153_38  ✓  hits=3  P@4 = 3/4 = 0.750
-rank 5: c153_35  ✓  hits=4  P@5 = 4/5 = 0.800
-
-AP = (1.000 + 1.000 + 0.750 + 0.800) / 4 = 0.8875
-```
-
-If an irrelevant video appears at rank 3, it pushes all subsequent relevant videos to lower ranks, reducing their precision contribution. Good ordering is rewarded, bad ordering is penalised automatically.
-
-**mAP** = mean of AP across all queries.
-
----
-
-### Results on Test Set (4 queries, top-5 retrieval)
-
-Ground truth: a video is relevant if its ID prefix matches the query's action class.
+### Baseline Results (mAP@5 = 0.8688)
 
 | Query | R1 | R2 | R3 | R4 | R5 | AP |
 |---|---|---|---|---|---|---|
@@ -296,25 +255,3 @@ Ground truth: a video is relevant if its ID prefix matches the query's action cl
 | A person laughing audibly while watching TV | c131_20 ✓ | c131_13 ✓ | c131_18 ✓ | c137_26 ✗ | c131_4 ✓ | 0.9500 |
 | Water streaming from a faucet into a sink | c121_c139_2 ✓ | c153_37 ✗ | c121_c139_3 ✓ | c121_c139_9 ✓ | c121_c139_6 ✓ | 0.8042 |
 | **mAP@5** | | | | | | **0.8688** |
-
-### **mAP@5 = 0.8688**
-
-4 irrelevant results across 20 retrieved videos:
-- `c137_48` (vacuum class) at rank 3 for the sneezing query
-- `c153_35` (sneezing class) at rank 2 for the vacuum query
-- `c137_26` (vacuum class) at rank 4 for the laughing/TV query
-- `c153_37` (sneezing class) at rank 2 for the faucet query
-
----
-
-## Configuration
-
-| Constant | File | Default | Description |
-|---|---|---|---|
-| `CONFIDENCE_THRESHOLD` | `nodes.py` | `0.75` | Below this → video is sent to tool_planner |
-| `AUDIO_SUFFICIENT_THRESHOLD` | `nodes.py` | `0.80` | Audio confidence above this → skip VLM |
-| `TOP_CANDIDATES` | `search.py` | `20` | Candidate pool size from similarity search |
-| `TOP_K` | `search.py` | `5` | Final results to return |
-| `EMBED_MODEL` | `search.py` | `sentence-transformers/all-minilm-l6-v2` | OpenRouter embedding model |
-| Reasoning LLM | `nodes.py` | `google/gemini-2.5-flash-lite` | Used for all text reasoning nodes |
-| VLM | `tools.py` | `google/gemini-2.5-flash` | Used for frame-level video analysis |
