@@ -3,16 +3,18 @@ from dataclasses import dataclass, field
 from typing import Any
 from typing_extensions import TypedDict
 
+from .tool_registry import ToolRegistry
+
 
 @dataclass
 class VideoCandidate:
     video_id: str
     video_path: str          # local path or URL to the video file
-    description: str         # pre-computed text description
+    description: str         # pre-computed text description (kept for reference, not scored)
     similarity_score: float  # score from initial vector search
-    confidence: float = 0.0  # agent-assigned confidence that this matches query
+    confidence: float = 0.0  # final score after tool exploration
     tool_results: dict[str, Any] = field(default_factory=dict)
-    # e.g. {"vlm": "detailed analysis...", "audio": {"label": "dog_bark", "score": 0.92}}
+    # e.g. {"audio": {"match_score": 0.85, ...}, "yolo": {"match_score": 0.72, ...}}
 
 
 class AgentState(TypedDict):
@@ -20,12 +22,13 @@ class AgentState(TypedDict):
     top_k: int
     candidates: list[VideoCandidate]
 
-    # filled by query_analyzer
-    is_audio_query: bool
+    # tool registry (passed through all nodes)
+    tool_registry: ToolRegistry
 
-    # filled by tool_planner
-    # maps video_id -> list of tool names to run: "vlm" | "audio"
-    tool_plan: dict[str, list[str]]
+    # filled by tool_planner — query-level paths applied to ALL candidates
+    # e.g. [["audio"], ["yolo"], ["vlm_qwen"], ["audio", "vlm_gemini"], ["vlm_gemini"]]
+    # ordered cheapest/most-likely first; executor stops early per video when confident
+    tool_plan: list[list[str]]
 
     # final output
     results: list[VideoCandidate]

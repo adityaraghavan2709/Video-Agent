@@ -107,14 +107,159 @@ json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
 
 ---
 
+## 9. tool_planner JSONDecodeError — LLM Response Not Pure JSON
+
+**Error:**
+```
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+    parsed = json.loads(raw)
+During task with name 'tool_planner'
+```
+
+**Cause:** The reasoning LLM (`gemini-2.5-flash-lite`) returned a response wrapped in markdown code fences or with extra text before/after the JSON. The simple code fence stripping (`raw.split("```")[1]`) failed on edge cases:
+- Response had `\`\`\`json\n{...}\`\`\`` with extra whitespace
+- Response had explanatory text before the JSON
+- Response was empty or malformed
+
+**Context:** This occurred after the architecture was redesigned to a 3-node linear flow (`tool_planner → tool_executor → re_ranker`) where `tool_planner` generates exploration paths as JSON: `{"paths": [["audio"], ["yolo"], ...]}`.
+
+**Fix:** Added a robust `_extract_json()` helper in `nodes.py` that:
+1. Searches through all code fence blocks for valid JSON
+2. Scans for the first `{` or `[` character if no fences found
+3. Handles `\`\`\`json`, `\`\`\``, and plain text responses
+
+Also added a fallback: if JSON parsing still fails, `tool_planner` defaults to running all available tools sequentially (one per path):
+```python
+except json.JSONDecodeError:
+    all_tools = list(registry.tools.keys())
+    parsed = {"paths": [[t] for t in all_tools]}
+```
+
+Added debug print (`Raw LLM response:`) to both `tool_planner` and `re_ranker` for diagnosing future parse issues.
+
+---
+
+## 10. Architecture Redesign — Multi-Path Tool Exploration
+
+**Date:** 2026-03-16
+
+**What changed:** Complete rewrite of the agent from a 5-node graph with description scoring and hardcoded escalation to a 3-node linear flow with dynamic multi-path tool exploration.
+
+**Old architecture (5 nodes + routing):**
+```
+query_analyzer → [router] → finalize (confident)
+                           → tool_planner → [router] → tool_executor → re_ranker
+```
+- `query_analyzer` scored descriptions + classified queries
+- Routing decisions based on `CONFIDENCE_THRESHOLD` (0.75)
+- Hardcoded `AUDIO_SUFFICIENT_THRESHOLD` (0.8) for escalation
+- Fixed score fusion formula: `0.3*desc + 0.3*audio + 0.4*vlm`
+- Tool assignments were per-video
+
+**New architecture (3 nodes, linear):**
+```
+tool_planner → tool_executor → re_ranker
+```
+- No description scoring — purely tool-driven
+- LLM generates up to 5 exploration paths per query (not per video)
+- Executor applies paths to all candidates with early stopping (`PATH_CONFIDENCE` = 0.80)
+- Score = `max(all tool match_scores)` — no weighted fusion
+- Tools reused across paths (skip if already run)
+
+**Files modified:**
+| File | Change |
+|------|--------|
+| `agent/state.py` | `tool_plan` changed from `dict[str, list[str]]` to `list[list[str]]`; removed `is_audio_query` |
+| `agent/nodes.py` | Removed `query_analyzer`, `finalize`, `_fuse_score`, `CONFIDENCE_THRESHOLD`, `AUDIO_SUFFICIENT_THRESHOLD`. Added `_extract_json()`, rewritten `tool_planner`, `tool_executor`, `re_ranker` |
+| `agent/graph.py` | Removed routing logic, conditional edges. Linear: planner → executor → ranker |
+| `search.py` | Removed `is_audio_query`, `audio_keywords` from state. Results show paths + per-tool scores |
+| `agent/run.py` | Same state cleanup. Results show paths + tool details |
+| `draw_diagram.py` | Rewritten for new 3-node multi-path architecture |
+| `agent/tool_registry.py` | Cost format `:.3f` → `:.5f` so LLM can see cost differences |
+
+**Removed constants/functions:**
+- `CONFIDENCE_THRESHOLD` (was 0.75)
+- `AUDIO_SUFFICIENT_THRESHOLD` (was 0.8)
+- `query_analyzer()` node
+- `finalize()` node
+- `_fuse_score()` function
+- `route_after_analysis()` routing
+- `route_after_planning()` routing
+
+---
+
+## 11. VLM Simplified — Removed Relevance Flag
+
+**Date:** 2026-03-16
+
+**What changed:** Both VLM tools (`call_vlm_gemini`, `call_vlm_qwen`) were asking the model for `{"relevant": true|false, "confidence": 0.0-1.0}` then deriving `match_score` from those two fields with conditional logic. Simplified to ask for `match_score` directly.
+
+**Old prompt:**
+```
+Respond ONLY with valid JSON:
+{"analysis": "<reasoning>", "relevant": true|false, "confidence": 0.0-1.0}
+```
+Then in Python: `match_score = confidence if relevant else 1.0 - confidence`
+
+**New prompt:**
+```
+Respond ONLY with valid JSON:
+{"analysis": "<your reasoning>", "match_score": 0.0-1.0}
+Where match_score is 0.0 (completely irrelevant) to 1.0 (100% relevant).
+```
+
+**Return shape changed from:**
+```python
+{"match_score", "analysis", "relevant", "confidence", "cost"}
+```
+**To:**
+```python
+{"match_score", "analysis", "cost"}
+```
+
+---
+
+## 12. Cost Constants Recalibrated
+
+**Date:** 2026-03-16
+
+**What changed:** Costs updated to reflect actual OpenRouter token pricing and local inference complexity.
+
+**Old costs:**
+```python
+COST_AUDIO_AST = 0.001
+COST_VLM_GEMINI = 0.30    # wildly overestimated
+COST_VLM_QWEN = 0.10      # wildly overestimated
+COST_YOLO = 0.002
+```
+
+**New costs (based on actual pricing):**
+```python
+COST_YOLO = 0.00005        # YOLOv8 nano, 3.2M params, ~3s local
+COST_AUDIO_AST = 0.0001    # Audio AST, 83M params, ~5s local
+COST_VLM_QWEN = 0.00015    # ~1100 input + ~100 output tokens @ $0.10/$0.40 per M
+COST_VLM_GEMINI = 0.0015   # ~4200 input + ~100 output tokens @ $0.30/$2.50 per M
+```
+
+**Pricing sources (OpenRouter):**
+- Gemini 2.5 Flash: $0.30/M input, $2.50/M output
+- Qwen 3.5 Flash: $0.10/M input, $0.40/M output
+
+---
+
 ## Summary of All Schema Changes
 
-| Field | Old | New |
+
+
+| Field | Old | Current |
 |---|---|---|
-| Audio tool input | `video_path, audio_keywords` | `video_path` only |
-| Audio tool output | `present, matched_keywords, best_match_score, top_labels` | `top_labels, cost` + LLM adds `relevant, confidence, reason` |
-| VLM tool output | `analysis, relevant, confidence` (ambiguous meaning) | `analysis, relevant, confidence` (confidence = match probability 0–1) |
-| Fused score | used raw `vlm["confidence"]` | flips when `relevant=False` |
+| Audio tool input | `video_path, audio_keywords` | `video_path, query` |
+| Audio tool output | `present, matched_keywords, best_match_score, top_labels` | `match_score, reason, top_labels, cost` |
+| VLM tool output | `analysis, relevant, confidence` | `match_score, analysis, cost` |
+| Score computation | Weighted fusion `0.3*desc + 0.7*tool` | `max(all tool match_scores)` |
+| Tool plan format | `dict[str, list[str]]` (per-video) | `list[list[str]]` (per-query paths) |
+| State fields removed | `is_audio_query`, `audio_keywords` | — |
+| Nodes | 5 (`query_analyzer`, `tool_planner`, `tool_executor`, `re_ranker`, `finalize`) | 3 (`tool_planner`, `tool_executor`, `re_ranker`) |
 
 ---
 
@@ -123,14 +268,15 @@ json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
 | Update | Where | What Changed |
 |---|---|---|
 | Reasoning LLM moved to OpenRouter | `nodes.py` | Was `gpt-4o-mini` via OpenAI, now `gemini-2.5-flash-lite` via OpenRouter |
-| Audio tool redesigned | `tools.py`, `nodes.py` | Removed keyword matching; raw AST labels → reasoning LLM judges relevance |
-| VLM escalation logic | `nodes.py` `tool_executor` | Added `run_vlm` flag; audio inconclusive always triggers VLM |
-| Score fusion | `nodes.py` `_fuse_score` | Deterministic weighted formula replacing pure LLM ranking |
-| VLM score inversion | `nodes.py` `_fuse_score` | Flips `confidence` when `relevant=False` |
-| Hard veto cap | `nodes.py` `_fuse_score` | VLM rejection caps fused score at 0.4 |
-| Per-run logging | `search.py` | `_Tee` class mirrors stdout to timestamped file in `logs/` |
-| Total time tracking | `search.py` | Wall-clock time reported in results summary |
-| Per-tool time tracking | `nodes.py` `tool_executor` | Each tool call and each video reports elapsed seconds |
-| Re-ranker fallback | `nodes.py` `re_ranker` | Falls back to fused score sort on LLM parse failure |
-| Score breakdown table | `nodes.py` `re_ranker` | Prints desc/audio/vlm/fused per candidate before final ranking |
-| "Description sufficient" clarification | `nodes.py` `tool_planner` | Planner assigns `[]` when description clearly resolves relevance either way — not just when confident it matches |
+| Audio tool redesigned | `tools.py` | Removed keyword matching; AST labels → LLM judges relevance |
+| VLM simplified | `tools.py` | Removed `relevant` flag; model returns `match_score` directly |
+| 4 tools registered | `tools.py`, `graph.py` | Audio ($0.0001), YOLO ($0.00005), Qwen VLM ($0.00015), Gemini VLM ($0.0015) |
+| Tool abstraction layer | `tool.py`, `tool_registry.py` | ToolCard, Tool, ToolRegistry classes |
+| Multi-path exploration | `nodes.py` | LLM generates up to 5 paths; executor stops early per video |
+| Architecture simplified | `graph.py` | 5 nodes + routing → 3 nodes linear |
+| Description scoring removed | `nodes.py` | No `query_analyzer`; purely tool-driven |
+| Score = max(tools) | `nodes.py` | Replaced weighted fusion with `max(match_scores)` |
+| Costs recalibrated | `tools.py` | Based on actual OpenRouter token pricing + local model complexity |
+| Robust JSON parsing | `nodes.py` | `_extract_json()` helper with fallbacks |
+| Results show paths | `search.py`, `run.py` | Output displays paths planned + per-tool scores |
+| Re-ranker fallback | `nodes.py` | Falls back to score sort on LLM parse failure |

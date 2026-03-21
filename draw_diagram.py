@@ -1,213 +1,146 @@
 """
-Draws a clean, simple VASTRA agent execution diagram.
+Draws a clean VASTRA agent execution diagram.
+Minimal style, clear arrows, linear progression.
 """
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
 from matplotlib.patches import FancyBboxPatch
 
-fig, ax = plt.subplots(figsize=(11, 18))
-ax.set_xlim(0, 11)
-ax.set_ylim(0, 18)
+fig, ax = plt.subplots(figsize=(10, 20))
+ax.set_xlim(0, 10)
+ax.set_ylim(0, 20)
 ax.axis("off")
 fig.patch.set_facecolor("#0f1117")
 ax.set_facecolor("#0f1117")
 
-C = {
-    "bg":      "#0f1117",
-    "node":    "#1e2230",
-    "accent":  "#4f8ef7",
-    "green":   "#3ecf8e",
-    "orange":  "#f7944f",
-    "red":     "#f75f5f",
-    "purple":  "#9b7ff7",
-    "text":    "#e8eaf0",
-    "sub":     "#8a8fa8",
-    "border":  "#2e3450",
-}
+# Palette: just two tones + white
+BLUE = "#4f8ef7"
+DIM = "#555e75"
+WHITE = "#e8eaf0"
+GREY = "#8a8fa8"
+NODE_BG = "#1a1e2e"
+BORDER = "#2e3450"
 
 
-def box(ax, x, y, w, h, title, subtitle="", color=C["accent"]):
+def box(x, y, w, h, title, subtitle="", border=BLUE):
     rect = FancyBboxPatch((x - w/2, y - h/2), w, h,
-                          boxstyle="round,pad=0.1",
-                          facecolor=C["node"], edgecolor=color,
+                          boxstyle="round,pad=0.12",
+                          facecolor=NODE_BG, edgecolor=border,
                           linewidth=2, zorder=3)
     ax.add_patch(rect)
     ty = y + (0.15 if subtitle else 0)
     ax.text(x, ty, title, ha="center", va="center",
-            fontsize=10.5, fontweight="bold", color=color, zorder=4)
+            fontsize=11, fontweight="bold", color=WHITE, zorder=4)
     if subtitle:
         ax.text(x, y - 0.22, subtitle, ha="center", va="center",
-                fontsize=8, color=C["sub"], zorder=4)
+                fontsize=8.5, color=GREY, zorder=4)
 
 
-def diamond(ax, x, y, w, h, label, color=C["orange"]):
-    pts = [(x, y+h/2), (x+w/2, y), (x, y-h/2), (x-w/2, y)]
-    ax.add_patch(plt.Polygon(pts, closed=True,
-                             facecolor=C["node"], edgecolor=color,
-                             linewidth=2, zorder=3))
-    ax.text(x, y, label, ha="center", va="center",
-            fontsize=9.5, fontweight="bold", color=color, zorder=4)
-
-
-def arrow(ax, x1, y1, x2, y2, label="", color=C["accent"]):
+def arrow(x1, y1, x2, y2, label=""):
     ax.annotate("", xy=(x2, y2), xytext=(x1, y1),
-                arrowprops=dict(arrowstyle="-|>", color=color,
-                                lw=1.8, mutation_scale=14), zorder=2)
+                arrowprops=dict(arrowstyle="-|>", color=DIM,
+                                lw=2, mutation_scale=15), zorder=2)
     if label:
         mx, my = (x1+x2)/2, (y1+y2)/2
-        offset_x = 0.15 if x2 >= x1 else -0.15
-        ax.text(mx + offset_x, my, label, ha="left" if x2 >= x1 else "right",
-                va="center", fontsize=8.5, color=color, fontweight="bold")
+        ax.text(mx + 0.15, my, label, ha="left", va="center",
+                fontsize=8.5, color=GREY, fontstyle="italic")
 
 
-# ── Title ─────────────────────────────────────────────────────────────────────
-ax.text(5.5, 17.5, "VASTRA Agent", ha="center", fontsize=16,
-        fontweight="bold", color=C["text"])
-ax.text(5.5, 17.1, "Cost-Aware Video Retrieval", ha="center",
-        fontsize=10, color=C["sub"])
+# ── Title ──────────────────────────────────────────────────────────────────
+ax.text(5, 19.4, "VASTRA Agent", ha="center", fontsize=18,
+        fontweight="bold", color=WHITE)
+ax.text(5, 19.0, "Cost-Aware Video Retrieval Pipeline", ha="center",
+        fontsize=10, color=GREY)
 
-# ── Nodes ─────────────────────────────────────────────────────────────────────
-box(ax, 5.5, 16.3, 4.0, 0.65, "User Query", color=C["text"])
+# ── Nodes (top to bottom, evenly spaced) ─────────────────────────────────
+cx = 5
 
-box(ax, 5.5, 15.2, 5.0, 0.7,
-    "Similarity Search",
-    subtitle="Embed query + descriptions → top 20 candidates",
-    color=C["accent"])
+# 1. User Query
+box(cx, 18.0, 4.0, 0.7, "User Query", border=DIM)
 
-box(ax, 5.5, 13.95, 5.0, 0.75,
-    "query_analyzer",
-    subtitle="Score descriptions · detect audio query",
-    color=C["accent"])
+# 2. Embedding Search
+box(cx, 16.5, 5.5, 0.8,
+    "Embedding Similarity Search",
+    subtitle="query + descriptions → top-20 candidates",
+    border=BLUE)
 
-diamond(ax, 5.5, 12.85, 4.2, 0.75, "≥ 5 confident?")
-
-# Fast path
-box(ax, 9.2, 12.85, 2.6, 0.6, "Finalize", subtitle="Skip tools", color=C["green"])
-
-box(ax, 5.5, 11.7, 5.0, 0.75,
+# 3. Tool Planner
+box(cx, 14.8, 5.5, 1.0,
     "tool_planner",
-    subtitle="Assign cheapest tool per uncertain video",
-    color=C["accent"])
+    subtitle="LLM generates up to 5 paths · each path = 1+ tools",
+    border=BLUE)
 
-diamond(ax, 5.5, 10.65, 4.0, 0.7, "Tools assigned?")
+# 4. Tool Executor (large block)
+ex_y = 10.6
+ex_h = 6.0
+outer = FancyBboxPatch((1.5, ex_y - ex_h/2), 7, ex_h,
+                        boxstyle="round,pad=0.12",
+                        facecolor="#12151d", edgecolor=BORDER,
+                        linewidth=1.5, linestyle="--", zorder=1)
+ax.add_patch(outer)
+ax.text(2.0, ex_y + ex_h/2 - 0.35, "tool_executor", ha="left",
+        fontsize=11, fontweight="bold", color=WHITE)
+ax.text(2.0, ex_y + ex_h/2 - 0.7,
+        "For each candidate, execute paths in cheapest-first order:",
+        ha="left", fontsize=8.5, color=GREY)
 
-# No tools path
-box(ax, 9.2, 10.65, 2.6, 0.6, "Skip ahead", subtitle="No tools needed", color=C["green"])
-
-# tool_executor dashed box
-exec_rect = FancyBboxPatch((2.2, 8.35), 6.6, 1.95,
-                           boxstyle="round,pad=0.1",
-                           facecolor="#13171f", edgecolor=C["border"],
-                           linewidth=1.5, linestyle="--", zorder=1)
-ax.add_patch(exec_rect)
-ax.text(2.6, 10.18, "tool_executor", ha="left", fontsize=9,
-        fontweight="bold", color=C["accent"])
-
-box(ax, 4.3, 9.5, 2.8, 0.65,
-    "Audio AST",
-    subtitle="Local · classify sounds",
-    color=C["purple"])
-
-box(ax, 4.3, 8.75, 2.8, 0.6,
-    "Reasoning LLM",
-    subtitle="match_score: 0–1",
-    color=C["purple"])
-
-diamond(ax, 4.3, 8.0, 2.8, 0.6, "match_score ≥ 0.8?")
-
-box(ax, 8.0, 8.75, 2.8, 0.75,
-    "VLM",
-    subtitle="16 frames · match score",
-    color=C["red"])
-
-box(ax, 5.5, 7.0, 5.0, 0.75,
-    "re_ranker",
-    subtitle="Fuse match_scores · LLM final ordering",
-    color=C["accent"])
-
-box(ax, 5.5, 5.9, 4.0, 0.65, "Top-5 Results", color=C["green"])
-
-# ── Arrows ────────────────────────────────────────────────────────────────────
-arrow(ax, 5.5, 15.97, 5.5, 15.55)
-arrow(ax, 5.5, 14.85, 5.5, 14.32)
-arrow(ax, 5.5, 13.57, 5.5, 13.22)
-
-# Router 1: YES → finalize
-arrow(ax, 7.6, 12.85, 7.9, 12.85, label="YES", color=C["green"])
-# finalize curves down to results
-ax.annotate("", xy=(5.5, 6.22), xytext=(9.2, 12.54),
-            arrowprops=dict(arrowstyle="-|>", color=C["green"],
-                            lw=1.6, mutation_scale=13,
-                            connectionstyle="arc3,rad=-0.35"), zorder=2)
-
-# Router 1: NO → tool_planner
-arrow(ax, 5.5, 12.47, 5.5, 12.07, label="NO", color=C["orange"])
-
-arrow(ax, 5.5, 11.32, 5.5, 11.0)
-
-# Router 2: YES → tool_executor
-arrow(ax, 5.5, 10.3, 5.5, 10.3, color=C["orange"])
-arrow(ax, 5.5, 10.3, 5.5, 9.82, label="YES", color=C["orange"])
-
-# Router 2: NO → skip
-arrow(ax, 7.5, 10.65, 7.9, 10.65, label="NO", color=C["green"])
-ax.annotate("", xy=(8.0, 7.37), xytext=(9.2, 10.34),
-            arrowprops=dict(arrowstyle="-|>", color=C["green"],
-                            lw=1.5, mutation_scale=12,
-                            connectionstyle="arc3,rad=0.35"), zorder=2)
-
-# Audio AST → LLM
-arrow(ax, 4.3, 9.17, 4.3, 9.05)
-
-# LLM → decision
-arrow(ax, 4.3, 8.45, 4.3, 8.3)
-
-# Decision YES (resolved)
-ax.annotate("", xy=(3.1, 7.37), xytext=(3.25, 7.97),
-            arrowprops=dict(arrowstyle="-|>", color=C["green"],
-                            lw=1.5, mutation_scale=12), zorder=2)
-ax.text(2.6, 7.7, "YES", ha="center", fontsize=8.5,
-        color=C["green"], fontweight="bold")
-
-# Decision NO → VLM
-arrow(ax, 5.7, 8.0, 7.9, 8.55, label="NO", color=C["red"])
-
-# VLM → re_ranker
-ax.annotate("", xy=(6.5, 7.37), xytext=(8.0, 8.37),
-            arrowprops=dict(arrowstyle="-|>", color=C["red"],
-                            lw=1.5, mutation_scale=12,
-                            connectionstyle="arc3,rad=0.2"), zorder=2)
-
-# tool_executor → re_ranker
-arrow(ax, 5.5, 8.35, 5.5, 7.37)
-
-# re_ranker → results
-arrow(ax, 5.5, 6.62, 5.5, 6.22)
-
-# ── Legend ────────────────────────────────────────────────────────────────────
-items = [
-    (C["accent"],  "LLM node"),
-    (C["purple"],  "Audio pipeline"),
-    (C["red"],     "VLM (expensive)"),
-    (C["green"],   "Fast / resolved"),
-    (C["orange"],  "Decision"),
+# Example paths inside executor (each path = 1+ tools)
+py = ex_y + 1.6
+paths_example = [
+    ("Path 1", "[audio]", "1 cheap tool"),
+    ("Path 2", "[yolo]", "1 complementary tool"),
+    ("Path 3", "[audio, yolo]", "combine modalities"),
+    ("Path 4", "[yolo, vlm_qwen]", "add cheap VLM"),
+    ("Path 5", "[audio, yolo, vlm_gemini]", "full expensive sweep"),
 ]
-lx, ly = 0.2, 5.5
-ax.text(lx, ly, "Legend", fontsize=9, fontweight="bold", color=C["text"])
-for i, (col, lbl) in enumerate(items):
-    y = ly - 0.42 - i * 0.38
-    r = FancyBboxPatch((lx, y - 0.11), 0.28, 0.22,
-                       boxstyle="round,pad=0.03",
-                       facecolor=C["node"], edgecolor=col,
-                       linewidth=1.5, zorder=5)
-    ax.add_patch(r)
-    ax.text(lx + 0.42, y, lbl, ha="left", va="center",
-            fontsize=8, color=C["sub"])
+for i, (path, tools, note) in enumerate(paths_example):
+    sy = py - i * 0.95
+    # Step box
+    rect = FancyBboxPatch((2.2, sy - 0.22), 5.2, 0.44,
+                          boxstyle="round,pad=0.06",
+                          facecolor=NODE_BG, edgecolor=BORDER,
+                          linewidth=1.5, zorder=3)
+    ax.add_patch(rect)
+    ax.text(2.4, sy, f"{path}:  {tools}", ha="left", va="center",
+            fontsize=9, color=WHITE, zorder=4, family="monospace")
+    ax.text(7.2, sy, note, ha="left", va="center",
+            fontsize=8, color=DIM, fontstyle="italic", zorder=4)
+
+    # Arrow + early-stop check between paths
+    if i < len(paths_example) - 1:
+        arrow(4.8, sy - 0.22, 4.8, sy - 0.73)
+        ax.text(5.0, sy - 0.48, "score < 0.80?", ha="left", va="center",
+                fontsize=7.5, color=GREY, fontstyle="italic")
+
+# 5. Re-ranker
+box(cx, 6.0, 5.5, 0.9,
+    "re_ranker",
+    subtitle="Sort by best tool score · LLM tie-break · select top-K",
+    border=BLUE)
+
+# 6. Results
+box(cx, 4.3, 4.5, 0.7, "Top-K Results + Costs", border=DIM)
+
+# ── Main flow arrows ──────────────────────────────────────────────────────
+arrow(cx, 17.65, cx, 16.9)      # query → search
+arrow(cx, 16.1, cx, 15.3)       # search → planner
+arrow(cx, 14.3, cx, ex_y + ex_h/2)  # planner → executor
+arrow(cx, ex_y - ex_h/2, cx, 6.45)  # executor → re_ranker
+arrow(cx, 5.55, cx, 4.65)       # re_ranker → results
+
+# ── Footer note ───────────────────────────────────────────────────────────
+ax.text(5, 3.2, "Score = max(all tool match_scores per video)", ha="center",
+        fontsize=9.5, fontweight="bold", color=WHITE)
+ax.text(5, 2.75, "Each path runs 1+ tools · already-run tools are skipped automatically",
+        ha="center", fontsize=8.5, color=GREY)
+ax.text(5, 2.35, "Early stop: if best_score ≥ 0.80, skip remaining (costlier) paths",
+        ha="center", fontsize=8.5, color=GREY)
+ax.text(5, 1.95, "Tools: Audio AST (local) · YOLO (local) · Qwen VLM (API) · Gemini VLM (API)",
+        ha="center", fontsize=8.5, color=GREY)
 
 plt.tight_layout()
 plt.savefig("agent_diagram.png", dpi=180, bbox_inches="tight",
-            facecolor=C["bg"])
+            facecolor="#0f1117")
 print("Saved agent_diagram.png")

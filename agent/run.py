@@ -12,23 +12,36 @@ def search(query: str, candidates: list[VideoCandidate], top_k: int = 3) -> list
         "query": query,
         "top_k": top_k,
         "candidates": candidates,
-        "is_audio_query": False,
-        "tool_plan": {},
+        "tool_plan": [],
         "results": [],
         "total_cost": 0.0,
     }
 
-    final_state = retrieval_agent.invoke(initial_state)
+    final_state = retrieval_agent(initial_state)
+
+    # ── Results ──────────────────────────────────────────────────────────────
+    results = final_state["results"]
+    tool_plan = final_state.get("tool_plan", [])
 
     print(f"\n[VASTRA] Query: '{query}'")
-    print(f"[VASTRA] Total tool cost: ${final_state['total_cost']:.4f}")
-    print(f"[VASTRA] Top {top_k} results:")
-    for i, r in enumerate(final_state["results"], 1):
-        print(f"  {i}. {r.video_id} (confidence={r.confidence:.2f})")
-        if r.tool_results:
-            print(f"     tool evidence: {r.tool_results}")
+    print(f"[VASTRA] Total tool cost: ${final_state['total_cost']:.5f}")
 
-    return final_state["results"]
+    print(f"[VASTRA] Exploration paths planned ({len(tool_plan)}):")
+    for i, path in enumerate(tool_plan, 1):
+        print(f"  path {i}: [{', '.join(path)}]")
+
+    print(f"[VASTRA] Top {top_k} results:")
+    for i, r in enumerate(results, 1):
+        tools_used = list(r.tool_results.keys()) if r.tool_results else []
+        print(f"  {i}. {r.video_id}  score={r.confidence:.3f}  tools={tools_used}")
+        for tool_name, result in r.tool_results.items():
+            score = result.get("match_score", 0.0)
+            detail = result.get("reason", result.get("analysis", ""))
+            if detail:
+                detail = f"  {detail[:100]}"
+            print(f"     [{tool_name}] match_score={score:.2f}{detail}")
+
+    return results
 
 
 if __name__ == "__main__":

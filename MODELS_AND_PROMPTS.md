@@ -15,7 +15,7 @@ No prompt — pure embedding API call.
 
 ---
 
-## 1. query_analyzer (`nodes.py`)
+## 1. tool_planner (`nodes.py`)
 
 **Model:** `google/gemini-2.5-flash-lite`
 **Provider:** OpenRouter (via LangChain `ChatOpenAI`)
@@ -23,127 +23,63 @@ No prompt — pure embedding API call.
 
 **Prompt:**
 ```
-You are a video retrieval assistant.
-
-User query: "{query}"
-
-Below are pre-computed descriptions for candidate videos. For each video, assign:
-1. confidence (0.0–1.0): how confident you are this video matches the query based
-   solely on its description.
-
-Also answer:
-- is_audio_query (true/false): does the query mention or imply anything that
-  produces a recognisable sound? This includes:
-  * explicit sound words ("barking", "music", "speech", "noise")
-  * objects/actions with distinctive sounds ("vacuum cleaner", "running engine",
-    "typing", "clapping", "alarm", "phone ringing", "TV playing")
-  * environments known for characteristic audio ("kitchen", "construction site",
-    "concert", "traffic")
-  When in doubt, set true — it is cheaper to run the audio tool than the VLM.
-
-Respond ONLY with valid JSON in this exact schema:
-{
-  "scores": {"<video_id>": <confidence_float>, ...},
-  "is_audio_query": bool
-}
-
-Candidate descriptions:
-[{video_id}] {description}
-...
-```
-
-**Output schema:**
-```json
-{
-  "scores": {"c153_27": 0.9, "c131_4": 0.6, ...},
-  "is_audio_query": true
-}
-```
-
----
-
-## 2. tool_planner (`nodes.py`)
-
-**Model:** `google/gemini-2.5-flash-lite`
-**Provider:** OpenRouter
-**Called once per query** (only if not enough confident candidates)
-
-**Prompt:**
-```
 You are a cost-aware video retrieval agent.
 
 User query: "{query}"
-is_audio_query: {True|False}
 
-Available tools (use the cheapest sufficient one):
-1. "audio" — Audio Spectrogram Transformer. Cost: $0.001/video.
-   Use when: query mentions specific sounds or audio events.
-2. "vlm" — Heavy Vision-Language Model via OpenRouter. Cost: $0.020/video.
-   Use when: description is visually ambiguous and needs detailed frame analysis.
+{tools_desc from registry}
 
-For each uncertain video below, choose the MINIMUM set of tools needed.
+Create exactly 5 exploration paths to determine if a video matches the query.
+Each path is a list of 1 or MORE tools to run together in that exploration step.
+The executor will try paths IN ORDER on each candidate video, stopping early once
+the best confidence score >= 0.80 is reached.
+
+A path can contain any number of tools (1, 2, 3, or even all tools).
+Running multiple tools in one path gives richer evidence for that exploration step.
+Tools already run in a previous path are automatically skipped (not re-run).
+
 Rules:
-- If the query is audio-related, assign "audio". The executor will automatically
-  escalate to "vlm" if audio confidence is insufficient — do NOT pre-assign "vlm"
-  for audio queries unless the description is also visually ambiguous.
-- Assign "vlm" only for purely visual ambiguity with no audio relevance.
-- If description is sufficient, assign [] (empty list).
-
-Uncertain candidates:
-[{video_id}] confidence={score} | description: {description}
-...
+- Create exactly 5 paths — use all 5 slots
+- Each path must be a UNIQUE combination (no duplicate paths)
+- Paths should ESCALATE in breadth and cost:
+  * Path 1: 1 cheap tool most likely to answer the query
+  * Path 2: 1-2 different or complementary tools
+  * Path 3: 2-3 tools combining different modalities (audio + visual)
+  * Path 4-5: Broader combinations including expensive tools
+- Consider the query carefully:
+  * Audio content → start with audio tools
+  * Visual content → start with yolo / visual tools
+  * Complex or ambiguous → combine audio + visual tools in later paths
+- Only use tool names from: {tool_names}
 
 Respond ONLY with valid JSON:
-{"<video_id>": ["tool1", ...], ...}
+{"paths": [["tool1"], ["tool2", "tool3"], ["tool1", "tool2", "tool3"], ...]}
 ```
 
 **Output schema:**
 ```json
 {
-  "c153_35": ["audio"],
-  "c137_9":  ["vlm"],
-  "c131_34": []
+  "paths": [["audio"], ["yolo"], ["audio", "yolo"], ["yolo", "vlm_qwen"], ["audio", "yolo", "vlm_gemini"]]
 }
 ```
 
 ---
 
-## 3. Audio AST — `call_audio_ast` (`tools.py`)
+## 2. Audio AST — `call_audio_ast` (`tools.py`)
 
 **Model:** `MIT/ast-finetuned-audioset-10-10-0.4593`
 **Provider:** Local (HuggingFace transformers)
-**Called once per video assigned `["audio"]`**
+**Called once per video when audio tool is in the active path**
 
-No prompt — pure model inference. Takes the video's audio waveform (16kHz mono), returns top-10 AudioSet classification labels with confidence scores.
+No prompt — pure model inference. Takes the video's audio waveform (16kHz mono), returns top-20 AudioSet classification labels with confidence scores.
 
-**Output schema:**
-```json
-{
-  "top_labels": [
-    {"label": "Vacuum cleaner", "score": 0.87},
-    {"label": "Mechanical fan", "score": 0.43},
-    ...
-  ],
-  "cost": 0.001
-}
-```
+Then an LLM judges relevance:
 
----
-
-## 4. Audio Relevance Judgement (`nodes.py` — `_run_audio`)
-
-**Model:** `google/gemini-2.5-flash-lite`
-**Provider:** OpenRouter
-**Called once per video that ran the audio tool**
-
-This is the step that bridges the gap between raw AudioSet labels and query relevance — the AST has no concept of the query, so the reasoning LLM interprets its output.
-
-**Prompt:**
+**Audio Relevance Prompt:**
 ```
 Query: "{query}"
 
 The Audio Spectrogram Transformer detected these sounds in the video:
-  {label} (score={score})
   {label} (score={score})
   ...
 
@@ -157,20 +93,61 @@ Respond ONLY with valid JSON:
 **Output schema:**
 ```json
 {
-  "match_score": 0.10,
-  "reason": "No sneezing or related sounds detected; dominant sounds are speech and TV noise."
+  "match_score": 0.85,
+  "reason": "Sneezing detected with high probability.",
+  "top_labels": [{"label": "Sneeze", "score": 0.87}, ...],
+  "cost": 0.000112
 }
 ```
 
-`match_score` is a direct match probability (0=definitely not, 1=definitely yes). If `match_score >= 0.8` → VLM is skipped. If `match_score < 0.8` → VLM runs automatically.
+`cost` = $0.0001 (local AST inference) + actual LLM judgement tokens × flash-lite pricing ($0.10/$0.40 per 1M).
 
 ---
 
-## 5. VLM — `call_vlm_openrouter` (`tools.py`)
+## 3. YOLO Object Detection — `call_yolo_detector` (`tools.py`)
+
+**Model:** YOLOv8 Nano (`yolov8n.pt`)
+**Provider:** Local (ultralytics)
+**Called once per video when yolo tool is in the active path**
+
+No prompt for detection — pure model inference on 8 frames. Collects detected objects across frames.
+
+Then an LLM judges relevance:
+
+**YOLO Relevance Prompt:**
+```
+Query: "{query}"
+
+Objects detected in video:
+{objects_str}
+
+Based on the detected objects, give a match_score: the probability (0.0=not relevant, 1.0=very relevant)
+that this video matches the query.
+
+Respond ONLY with valid JSON:
+{"match_score": 0.0-1.0, "reason": "<one sentence>"}
+```
+
+**Output schema:**
+```json
+{
+  "match_score": 0.72,
+  "reason": "Person detected but no vacuum cleaner identified.",
+  "objects_detected": ["person", "couch", "tv"],
+  "object_counts": {"person": 8, "couch": 4, "tv": 3},
+  "cost": 0.000062
+}
+```
+
+`cost` = $0.00005 (local YOLO inference) + actual LLM judgement tokens × flash-lite pricing ($0.10/$0.40 per 1M).
+
+---
+
+## 4. Gemini VLM — `call_vlm_gemini` (`tools.py`)
 
 **Model:** `google/gemini-2.5-flash`
 **Provider:** OpenRouter
-**Called once per video that reaches VLM step** (either directly assigned or escalated from audio)
+**Called once per video when vlm_gemini tool is in the active path**
 
 16 evenly-spaced frames extracted from the video and sent as base64 JPEG images.
 
@@ -179,11 +156,10 @@ Respond ONLY with valid JSON:
 You are a video relevance judge.
 User query: '{query}'
 
-Examine the video frames below and determine whether this video matches the query.
-Respond ONLY with valid JSON:
-{"analysis": "<reasoning>", "match_score": 0.0-1.0}
-where match_score is the probability (0=definitely not, 1=definitely yes)
-that this video matches the query.
+Examine the video frames below and determine how well this video
+matches the query. Respond ONLY with valid JSON:
+{"analysis": "<your reasoning>", "match_score": 0.0-1.0}
+Where match_score is 0.0 (completely irrelevant) to 1.0 (100% relevant).
 
 [16 base64 JPEG frames attached as image_url content blocks]
 ```
@@ -191,12 +167,36 @@ that this video matches the query.
 **Output schema:**
 ```json
 {
+  "match_score": 0.91,
   "analysis": "The video shows a woman using a vacuum cleaner on a carpet...",
-  "match_score": 0.91
+  "cost": 0.001843
 }
 ```
 
-`match_score` is used directly in score fusion — no flipping or hard caps applied.
+`cost` = actual `prompt_tokens` × $0.30/1M + `completion_tokens` × $2.50/1M from the OpenRouter response `usage` field.
+
+---
+
+## 5. Qwen VLM — `call_vlm_qwen` (`tools.py`)
+
+**Model:** `qwen/qwen3.5-flash-02-23`
+**Provider:** OpenRouter
+**Called once per video when vlm_qwen tool is in the active path**
+
+8 evenly-spaced frames (fewer than Gemini for speed/cost).
+
+**Prompt:** Same as Gemini VLM.
+
+**Output schema:**
+```json
+{
+  "match_score": 0.78,
+  "analysis": "Person appears to be sneezing in several frames...",
+  "cost": 0.000089
+}
+```
+
+`cost` = actual `prompt_tokens` × $0.065/1M + `completion_tokens` × $0.26/1M from the OpenRouter response `usage` field.
 
 ---
 
@@ -204,9 +204,9 @@ that this video matches the query.
 
 **Model:** `google/gemini-2.5-flash-lite`
 **Provider:** OpenRouter
-**Called once per query** (after fused scores are computed)
+**Called once per query** (after all tools have run)
 
-Receives candidates already sorted by deterministic fused score. The LLM's role is narrow — minor reordering only.
+Receives candidates sorted by `confidence` (= `max(match_score)` across tools). The LLM's role is to potentially reorder based on tool evidence.
 
 **Prompt:**
 ```
@@ -214,17 +214,17 @@ You are a video retrieval re-ranker.
 
 User query: "{query}"
 
-Each candidate has a pre-computed fused_score (0–1) combining description,
-audio, and VLM evidence. Your job:
-1. Accept the fused_score ordering unless you see a clear reason to swap adjacent
-   candidates (e.g. VLM analysis directly contradicts the query despite a high score).
-2. Prefer videos with higher VLM match_score when fused scores are close.
+Each candidate video was analyzed by tools. Each has a best_score (0–1) which is
+the highest match_score from any tool that ran. Your job:
+1. Accept the score ordering unless tool evidence clearly contradicts
+   the ranking (e.g. a tool's analysis says "no match" despite a high score).
+2. When scores are close, prefer candidates with stronger or more consistent
+   tool evidence across multiple tools.
 3. Return exactly {top_k} video IDs.
 
-Candidates (pre-sorted by fused_score):
-[{video_id}] fused_score={score}
-  audio: match_score={score}  reason={reason}
-  vlm:   match_score={score}  analysis={analysis[:150]}
+Candidates (pre-sorted by best_score):
+[{video_id}] best_score={score}
+  {tool_name}: score={score}  reason={reason}
 ...
 
 Respond ONLY with valid JSON:
@@ -236,7 +236,7 @@ Respond ONLY with valid JSON:
 {"ranked": ["c153_27", "c153_6", "c153_38", "c153_35", "c137_9"]}
 ```
 
-Falls back to fused score sort if LLM returns empty or malformed JSON.
+Falls back to score sort if LLM returns empty or malformed JSON.
 
 ---
 
@@ -265,10 +265,12 @@ Be factual and specific.
 | Step | Model | Provider | Input | Output |
 |---|---|---|---|---|
 | Embedding search | `sentence-transformers/all-minilm-l6-v2` | OpenRouter | Query + descriptions | Similarity scores |
-| query_analyzer | `gemini-2.5-flash-lite` | OpenRouter | Query + 20 descriptions | Per-video confidence + is_audio_query |
-| tool_planner | `gemini-2.5-flash-lite` | OpenRouter | Query + uncertain candidates | Tool plan per video |
-| Audio AST | `MIT/ast-finetuned-audioset-10-10-0.4593` | Local | Audio waveform | Top-10 AudioSet labels + scores |
+| tool_planner | `gemini-2.5-flash-lite` | OpenRouter | Query + tool registry | 5 exploration paths |
+| Audio AST | `MIT/ast-finetuned-audioset-10-10-0.4593` | Local | Audio waveform | Top-20 AudioSet labels + scores |
 | Audio judgement | `gemini-2.5-flash-lite` | OpenRouter | Query + AST labels | match_score, reason |
-| VLM | `gemini-2.5-flash` | OpenRouter | Query + 16 video frames | match_score, analysis |
-| re_ranker | `gemini-2.5-flash-lite` | OpenRouter | Query + fused scores + evidence | Ranked top-k video IDs |
+| YOLO detection | `yolov8n` | Local | 8 video frames | Detected objects + counts |
+| YOLO judgement | `gemini-2.5-flash-lite` | OpenRouter | Query + detected objects | match_score, reason |
+| Gemini VLM | `gemini-2.5-flash` | OpenRouter | Query + 16 video frames | match_score, analysis |
+| Qwen VLM | `qwen/qwen3.5-flash-02-23` | OpenRouter | Query + 8 video frames | match_score, analysis |
+| re_ranker | `gemini-2.5-flash-lite` | OpenRouter | Query + tool evidence | Ranked top-k video IDs |
 | Description gen | `gemini-2.5-flash` | OpenRouter | Full video file | ~200-word description |

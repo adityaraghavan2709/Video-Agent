@@ -1,62 +1,109 @@
 """
 LangGraph definition for the VASTRA cost-aware video retrieval agent.
 
-Flow:
-  query_analyzer → [route] → finalize          (all confident)
-                           → tool_planner
-                             → tool_executor
-                               → re_ranker
+Flow (linear, no routing):
+  tool_planner → tool_executor → re_ranker
+
+The agent explores each candidate video through up to 5 tool paths,
+stopping early per video once confident. No description scoring —
+purely tool-driven.
 """
 
 from __future__ import annotations
-from typing import Literal
 
 from langgraph.graph import StateGraph, END
 
-from .state import AgentState, VideoCandidate
+from .state import AgentState
+from .tool import ToolCard, Tool
+from .tool_registry import ToolRegistry
+from .tools import (
+    call_audio_ast,
+    call_vlm_gemini,
+    call_vlm_qwen,
+    call_yolo_detector,
+    COST_AUDIO_AST,
+    COST_VLM_GEMINI,
+    COST_VLM_QWEN,
+    COST_YOLO,
+)
 from .nodes import (
-    query_analyzer,
     tool_planner,
     tool_executor,
     re_ranker,
-    finalize,
-    CONFIDENCE_THRESHOLD,
 )
 
 
-# ── Routing logic ─────────────────────────────────────────────────────────────
+# ── Initialize tool registry ──────────────────────────────────────────────────
 
-def route_after_analysis(state: AgentState) -> Literal["finalize", "tool_planner"]:
-    """
-    After query_analyzer runs: if enough candidates are already confident,
-    skip tools entirely. Otherwise, plan tool usage.
-    """
-    candidates = state["candidates"]
-    top_k = state["top_k"]
+def _create_tool_registry() -> ToolRegistry:
+    """Create and populate the tool registry with available tools."""
+    registry = ToolRegistry()
 
-    # Count how many candidates clear the confidence threshold
-    confident = sorted(
-        [c for c in candidates if c.confidence >= CONFIDENCE_THRESHOLD],
-        key=lambda c: c.confidence,
-        reverse=True,
+    # Tool 1: Audio Spectrogram Transformer (Local, Cheap)
+    registry.register(
+        Tool(
+            card=ToolCard(
+                name="audio",
+                description="Audio Spectrogram Transformer. Detects sounds in video (sneezing, coughing, speech, music, etc.) and judges relevance to query via LLM. Fast local inference.",
+                cost=COST_AUDIO_AST,
+                latency_estimate=5.0,
+                suitable_for=["audio_queries", "mixed_queries"],
+                success_rate=0.85,
+                false_positive_rate=0.15,
+            ),
+            executor=call_audio_ast,
+        )
     )
 
-    if len(confident) >= top_k:
-        return "finalize"
-    return "tool_planner"
+    # Tool 2: Gemini VLM (Expensive, High Quality)
+    registry.register(
+        Tool(
+            card=ToolCard(
+                name="vlm_gemini",
+                description="Gemini 2.5 Flash Vision-Language Model via OpenRouter. High-quality visual analysis of video frames. Analyzes appearance, scene, objects, people, and actions. Expensive but very accurate.",
+                cost=COST_VLM_GEMINI,
+                latency_estimate=8.0,
+                suitable_for=["visual_queries", "mixed_queries"],
+                success_rate=0.90,
+                false_positive_rate=0.10,
+            ),
+            executor=call_vlm_gemini,
+        )
+    )
 
+    # Tool 3: Qwen VLM (Cheap, Fast Alternative)
+    registry.register(
+        Tool(
+            card=ToolCard(
+                name="vlm_qwen",
+                description="Qwen 2.5 VL Vision-Language Model via OpenRouter. Fast and cheap alternative to Gemini. Good for quick verification and cost-conscious checks.",
+                cost=COST_VLM_QWEN,
+                latency_estimate=4.0,
+                suitable_for=["visual_queries", "mixed_queries"],
+                success_rate=0.78,
+                false_positive_rate=0.22,
+            ),
+            executor=call_vlm_qwen,
+        )
+    )
 
-def route_after_planning(state: AgentState) -> Literal["tool_executor", "re_ranker"]:
-    """
-    If the tool plan is empty (agent decided no tools needed), go straight
-    to re-ranking with what we have.
-    """
-    tool_plan = state.get("tool_plan", {})
-    # Filter out videos that got an empty tool list
-    has_work = any(tools for tools in tool_plan.values())
-    if has_work:
-        return "tool_executor"
-    return "re_ranker"
+    # Tool 4: YOLO Object Detection (Local, Fast)
+    registry.register(
+        Tool(
+            card=ToolCard(
+                name="yolo",
+                description="YOLOv8 Object Detection. Detects objects, people, animals, vehicles, and scenes in video frames. Fast local inference. Good for object/scene identification.",
+                cost=COST_YOLO,
+                latency_estimate=3.0,
+                suitable_for=["visual_queries", "object_queries", "scene_queries", "mixed_queries"],
+                success_rate=0.88,
+                false_positive_rate=0.12,
+            ),
+            executor=call_yolo_detector,
+        )
+    )
+
+    return registry
 
 
 # ── Build the graph ───────────────────────────────────────────────────────────
@@ -64,32 +111,32 @@ def route_after_planning(state: AgentState) -> Literal["tool_executor", "re_rank
 def build_graph() -> StateGraph:
     builder = StateGraph(AgentState)
 
-    builder.add_node("query_analyzer", query_analyzer)
     builder.add_node("tool_planner", tool_planner)
     builder.add_node("tool_executor", tool_executor)
     builder.add_node("re_ranker", re_ranker)
-    builder.add_node("finalize", finalize)
 
-    builder.set_entry_point("query_analyzer")
+    builder.set_entry_point("tool_planner")
 
-    builder.add_conditional_edges(
-        "query_analyzer",
-        route_after_analysis,
-        {"finalize": "finalize", "tool_planner": "tool_planner"},
-    )
-
-    builder.add_conditional_edges(
-        "tool_planner",
-        route_after_planning,
-        {"tool_executor": "tool_executor", "re_ranker": "re_ranker"},
-    )
-
+    builder.add_edge("tool_planner", "tool_executor")
     builder.add_edge("tool_executor", "re_ranker")
     builder.add_edge("re_ranker", END)
-    builder.add_edge("finalize", END)
 
     return builder.compile()
 
 
 # Singleton compiled graph
-retrieval_agent = build_graph()
+_graph = build_graph()
+
+# Global registry (initialized once)
+_tool_registry = _create_tool_registry()
+
+
+def retrieval_agent(state: AgentState):
+    """
+    Execute the retrieval agent with the given state.
+    Automatically injects the tool registry if not present.
+    """
+    if "tool_registry" not in state:
+        state["tool_registry"] = _tool_registry
+
+    return _graph.invoke(state)

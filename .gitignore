@@ -16,6 +16,9 @@ logs/
 # Generated files
 agent_diagram.png
 descriptions.json
+yolov8n.pt
+*.pt
+*.pth
 __pycache__/
 *.pyc
 *.pyo

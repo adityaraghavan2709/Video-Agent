@@ -1,7 +1,11 @@
 """
-LangGraph node functions.
+LangGraph node functions for multi-path tool exploration.
 
-Each node receives the full AgentState and returns a dict of fields to update.
+Flow: tool_planner → tool_executor → re_ranker
+
+No description scoring — the agent explores videos purely through tools,
+running up to MAX_PATHS unique tool paths per video and stopping early
+once confident.
 """
 
 from __future__ import annotations
@@ -12,7 +16,6 @@ import time
 from langchain_openai import ChatOpenAI
 
 from .state import AgentState, VideoCandidate
-from .tools import call_vlm_openrouter, call_audio_ast, COST_VLM_OPENROUTER, COST_AUDIO_AST  # noqa: F401
 
 # ── LLM used for reasoning (cheap, text-only) via OpenRouter ─────────────────
 _llm = ChatOpenAI(
@@ -22,410 +25,317 @@ _llm = ChatOpenAI(
     base_url="https://openrouter.ai/api/v1",
 )
 
-CONFIDENCE_THRESHOLD = 0.75   # below this → agent seeks more evidence
+MAX_PATHS = 5              # maximum exploration paths per video
+PATH_CONFIDENCE = 0.80     # stop exploring paths when best score reaches this
+
+# OpenRouter pricing for google/gemini-2.5-flash-lite ($/token)
+_REASONING_LLM_COST_PER_INPUT_TOKEN  = 0.10 / 1_000_000
+_REASONING_LLM_COST_PER_OUTPUT_TOKEN = 0.40 / 1_000_000
 
 
-# ── Node 1: query_analyzer ───────────────────────────────────────────────────
+def _llm_cost(response) -> float:
+    """Compute the cost of a single LangChain LLM response using its usage metadata."""
+    usage = getattr(response, "usage_metadata", None)
+    if not usage:
+        return 0.0
+    input_tokens  = usage.get("input_tokens", 0)
+    output_tokens = usage.get("output_tokens", 0)
+    cost = (input_tokens  * _REASONING_LLM_COST_PER_INPUT_TOKEN
+          + output_tokens * _REASONING_LLM_COST_PER_OUTPUT_TOKEN)
+    print(f"  [llm_cost] {input_tokens} in + {output_tokens} out = ${cost:.6f}")
+    return cost
 
-def query_analyzer(state: AgentState) -> dict:
-    """
-    Score each candidate's description against the query.
-    Also detect if the query is audio-related.
-    """
-    candidates: list[VideoCandidate] = state["candidates"]
-    query = state["query"]
 
-    # Build a structured prompt asking the LLM to score all candidates at once
-    descriptions_block = "\n".join(
-        f"[{c.video_id}] {c.description}" for c in candidates
-    )
-
-    prompt = f"""You are a video retrieval assistant.
-
-User query: "{query}"
-
-Below are pre-computed descriptions for candidate videos. For each video, assign:
-1. confidence (0.0–1.0): how confident you are this video matches the query based
-   solely on its description.
-
-Also answer:
-- is_audio_query (true/false): does the query mention or imply anything that
-  produces a recognisable sound? This includes:
-  * explicit sound words ("barking", "music", "speech", "noise")
-  * objects/actions with distinctive sounds ("vacuum cleaner", "running engine",
-    "typing", "clapping", "alarm", "phone ringing", "TV playing")
-  * environments known for characteristic audio ("kitchen", "construction site",
-    "concert", "traffic")
-  When in doubt, set true — it is cheaper to run the audio tool than the VLM.
-
-Respond ONLY with valid JSON in this exact schema:
-{{
-  "scores": {{"<video_id>": <confidence_float>, ...}},
-  "is_audio_query": bool
-}}
-
-Candidate descriptions:
-{descriptions_block}
-"""
-
-    print(f"\n{'─'*60}")
-    print(f"[query_analyzer] Query: '{query}'")
-    print(f"[query_analyzer] Scoring {len(candidates)} candidates from description alone...")
-
-    response = _llm.invoke(prompt)
-    raw = response.content.strip()
-
-    # Strip markdown code fences if present
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
+def _extract_json(raw: str) -> dict:
+    """Extract JSON from an LLM response, handling code fences and extra text."""
     raw = raw.strip()
 
-    parsed: dict = json.loads(raw)
+    # Strip markdown code fences: ```json ... ``` or ``` ... ```
+    if "```" in raw:
+        parts = raw.split("```")
+        for part in parts[1:]:  # skip text before first fence
+            candidate = part.strip()
+            if candidate.startswith("json"):
+                candidate = candidate[4:].strip()
+            if candidate and candidate[0] in "{[":
+                raw = candidate
+                break
 
-    scores: dict[str, float] = parsed.get("scores", {})
-    is_audio_query: bool = parsed.get("is_audio_query", False)
+    # Try to find JSON object in the text
+    raw = raw.strip()
+    if not raw or raw[0] not in "{[":
+        # Look for first { or [ in the string
+        for i, ch in enumerate(raw):
+            if ch in "{[":
+                raw = raw[i:]
+                break
 
-    # Apply confidence scores back to candidates
-    updated_candidates = []
-    for c in candidates:
-        c.confidence = scores.get(c.video_id, 0.0)
-        updated_candidates.append(c)
-
-    print(f"[query_analyzer] is_audio_query={is_audio_query}")
-    print(f"[query_analyzer] Confidence scores per video:")
-    for c in sorted(updated_candidates, key=lambda x: x.confidence, reverse=True):
-        bar = "█" * int(c.confidence * 20)
-        flag = " ✓" if c.confidence >= CONFIDENCE_THRESHOLD else " ?"
-        print(f"  {c.video_id:<22} {c.confidence:.2f}  {bar}{flag}")
-
-    return {
-        "candidates": updated_candidates,
-        "is_audio_query": is_audio_query,
-    }
+    return json.loads(raw)
 
 
-# ── Node 2: tool_planner ─────────────────────────────────────────────────────
+# ── Node 1: tool_planner ─────────────────────────────────────────────────────
 
 def tool_planner(state: AgentState) -> dict:
     """
-    For candidates that are uncertain (below CONFIDENCE_THRESHOLD), decide
-    which tools to run. Cost-aware ordering:
-      - Audio query + uncertain → try audio tool first (cheap)
-      - Visual ambiguity or audio insufficient → add VLM (expensive)
-    The planner uses a simple LLM call to reason about which tool is needed.
+    Analyze the query and available tools to generate up to MAX_PATHS
+    exploration paths. Each path is a unique combination of tools.
+
+    Paths are query-level (same for all candidate videos) and ordered
+    from cheapest / most-likely-to-succeed first.
+
+    The executor will apply these paths to every candidate video,
+    stopping early per video once confident.
     """
-    candidates = state["candidates"]
-    is_audio_query = state["is_audio_query"]
     query = state["query"]
+    registry = state["tool_registry"]
 
-    uncertain = [c for c in candidates if c.confidence < CONFIDENCE_THRESHOLD]
+    tools_desc = registry.to_planner_description()
 
-    if not uncertain:
-        return {"tool_plan": {}}
-
-    # Build tool options description for the LLM
-    tools_desc = f"""Available tools (use the cheapest sufficient one):
-1. "audio" — Audio Spectrogram Transformer. Cost: ${COST_AUDIO_AST:.3f}/video.
-   Use when: query mentions specific sounds or audio events.
-2. "vlm" — Heavy Vision-Language Model via OpenRouter. Cost: ${COST_VLM_OPENROUTER:.3f}/video.
-   Use when: description is visually ambiguous and needs detailed frame analysis.
-"""
-
-    uncertain_block = "\n".join(
-        f"[{c.video_id}] confidence={c.confidence:.2f} | description: {c.description}"
-        for c in uncertain
-    )
+    tool_names = list(registry.tools.keys())
 
     prompt = f"""You are a cost-aware video retrieval agent.
 
 User query: "{query}"
-is_audio_query: {is_audio_query}
 
 {tools_desc}
 
-For each uncertain video below, choose the MINIMUM set of tools needed.
-Rules:
-- If the query is audio-related, assign "audio". The executor will automatically
-  escalate to "vlm" if audio confidence is insufficient — do NOT pre-assign "vlm"
-  for audio queries unless the description is also visually ambiguous.
-- Assign "vlm" only for purely visual ambiguity with no audio relevance.
-- If description is sufficient, assign [] (empty list).
+Create exactly {MAX_PATHS} exploration paths to determine if a video matches the query.
+Each path is a list of 1 or MORE tools to run together in that exploration step.
+The executor will try paths IN ORDER on each candidate video, stopping early once
+the best confidence score >= {PATH_CONFIDENCE} is reached.
 
-Uncertain candidates:
-{uncertain_block}
+A path can contain any number of tools (1, 2, 3, or even all {len(tool_names)} tools).
+Running multiple tools in one path gives richer evidence for that exploration step.
+Tools already run in a previous path are automatically skipped (not re-run).
+
+Rules:
+- Create exactly {MAX_PATHS} paths — use all {MAX_PATHS} slots
+- Each path must be a UNIQUE combination (no duplicate paths)
+- Paths should ESCALATE in breadth and cost:
+  * Path 1: 1 cheap tool most likely to answer the query
+  * Path 2: 1-2 different or complementary tools
+  * Path 3: 2-3 tools combining different modalities (audio + visual)
+  * Path 4-5: Broader combinations including expensive tools
+- Consider the query carefully:
+  * Audio content (sounds, music, speech) → start with audio tools
+  * Visual content (objects, people, scenes) → start with yolo / visual tools
+  * Complex or ambiguous → combine audio + visual tools in later paths
+- Only use tool names from: {tool_names}
+
+Example for a query about "dog barking in park":
+{{"paths": [["audio"], ["yolo"], ["audio", "yolo"], ["yolo", "vlm_qwen"], ["audio", "yolo", "vlm_gemini"]]}}
 
 Respond ONLY with valid JSON:
-{{"<video_id>": ["tool1", ...], ...}}
+{{"paths": [["tool1"], ["tool2", "tool3"], ["tool1", "tool2", "tool3"], ...]}}
 """
 
     print(f"\n{'─'*60}")
-    print(f"[tool_planner] {len(uncertain)} uncertain videos need more evidence:")
-    for c in uncertain:
-        print(f"  {c.video_id:<22} confidence={c.confidence:.2f}")
+    print(f"[tool_planner] Query: '{query}'")
+    print(f"[tool_planner] Available tools: {list(registry.tools.keys())}")
+    print(f"[tool_planner] Generating up to {MAX_PATHS} exploration paths...")
 
     response = _llm.invoke(prompt)
     raw = response.content.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    raw = raw.strip()
+    print(f"[tool_planner] Raw LLM response:\n{raw[:500]}")
 
-    tool_plan: dict[str, list[str]] = json.loads(raw)
+    planner_cost = _llm_cost(response)
+    print(f"[tool_planner] LLM call cost: ${planner_cost:.6f}")
 
-    print(f"[tool_planner] Tool assignments:")
-    for vid_id, tools in tool_plan.items():
-        tools_str = ", ".join(tools) if tools else "none (description sufficient)"
-        print(f"  {vid_id:<22} → [{tools_str}]")
+    try:
+        parsed = _extract_json(raw)
+    except json.JSONDecodeError as e:
+        print(f"[tool_planner] JSON parse failed: {e}")
+        print(f"[tool_planner] Falling back to all tools sequentially")
+        all_tools = list(registry.tools.keys())
+        parsed = {"paths": [[t] for t in all_tools]}
 
-    return {"tool_plan": tool_plan}
+    paths: list[list[str]] = parsed["paths"][:MAX_PATHS]
+
+    print(f"[tool_planner] {len(paths)} paths planned:")
+    for i, path in enumerate(paths, 1):
+        est_cost = registry.estimate_cost(path)
+        print(f"  path {i}: [{', '.join(path)}]  est_cost=${est_cost:.5f}/video")
+
+    return {"tool_plan": paths, "total_cost": planner_cost}
 
 
-# ── Node 3: tool_executor ────────────────────────────────────────────────────
-
-AUDIO_SUFFICIENT_THRESHOLD = 0.8   # audio confidence above this → skip VLM
-
-
-def _run_audio(candidate, query: str) -> tuple[dict, float, float]:
-    """Run AST + LLM relevance judgement. Returns (result, cost, elapsed_seconds)."""
-    t0 = time.perf_counter()
-    ast_result = call_audio_ast(candidate.video_path)
-
-    labels_str = "\n".join(
-        f"  {e['label']} (score={e['score']:.2f})"
-        for e in ast_result["top_labels"]
-    )
-    relevance_prompt = f"""Query: "{query}"
-
-The Audio Spectrogram Transformer detected these sounds in the video:
-{labels_str}
-
-A label with score >= 0.5 is strongly present in the audio.
-Based on these detected sounds, give a match_score: the probability (0.0=definitely not, 1.0=definitely yes) that this video's audio matches the query.
-
-Respond ONLY with valid JSON:
-{{"match_score": 0.0-1.0, "reason": "<one sentence>"}}"""
-
-    llm_resp = _llm.invoke(relevance_prompt)
-    raw = llm_resp.content.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    relevance = json.loads(raw.strip())
-
-    elapsed = time.perf_counter() - t0
-    return {**ast_result, **relevance}, ast_result["cost"], elapsed
-
+# ── Node 2: tool_executor ────────────────────────────────────────────────────
 
 def tool_executor(state: AgentState) -> dict:
     """
-    Execute tools for each uncertain video with escalation logic:
-      1. Run audio tool first (cheap) if assigned.
-      2. If audio confidence >= AUDIO_SUFFICIENT_THRESHOLD → resolved, skip VLM.
-      3. Otherwise escalate to VLM (expensive).
+    Apply exploration paths to every candidate video.
+
+    For each video:
+      1. Iterate through paths in order (cheapest first)
+      2. Run each tool in the path (skip if already run in a previous path)
+      3. Compute best_score = max match_score across ALL tools run so far
+      4. If best_score >= PATH_CONFIDENCE → stop early, move to next video
+      5. After all paths (or early stop), store best_score as confidence
     """
     candidates = state["candidates"]
-    tool_plan = state["tool_plan"]
+    paths = state["tool_plan"]
     query = state["query"]
+    registry = state["tool_registry"]
     total_cost = state.get("total_cost", 0.0)
 
-    id_to_candidate = {c.video_id: c for c in candidates}
-
     print(f"\n{'─'*60}")
-    for video_id, tools in tool_plan.items():
-        candidate = id_to_candidate.get(video_id)
-        if not candidate or not tools:
-            continue
+    print(f"[tool_executor] Running {len(paths)} paths on {len(candidates)} candidates")
 
-        print(f"[tool_executor] {video_id} — plan: {tools}")
+    for candidate in candidates:
+        print(f"\n  {candidate.video_id}")
         video_t0 = time.perf_counter()
-        run_vlm = "vlm" in tools  # may be upgraded to True after audio
+        best_score = 0.0
 
-        # ── Step 1: audio (cheap) ─────────────────────────────────────────
-        if "audio" in tools:
-            print(f"  → audio AST ...", end=" ", flush=True)
-            result, cost, audio_secs = _run_audio(candidate, query)
-            candidate.tool_results["audio"] = result
-            total_cost += cost
-            print(f"match_score={result['match_score']:.2f}  cost=${cost:.3f}  time={audio_secs:.2f}s")
-            print(f"     reason: {result['reason']}")
-            print(f"     top labels: {[(e['label'], e['score']) for e in result['top_labels'][:3]]}")
+        for path_idx, path in enumerate(paths, 1):
+            print(f"    path {path_idx}/{len(paths)}: [{', '.join(path)}]")
 
-            if result["match_score"] >= AUDIO_SUFFICIENT_THRESHOLD:
-                video_secs = time.perf_counter() - video_t0
-                print(f"  ✓ audio match_score {result['match_score']:.2f} >= {AUDIO_SUFFICIENT_THRESHOLD} — skipping VLM  [video total: {video_secs:.2f}s]")
-                continue
+            for tool_name in path:
+                # Skip tools already run in a previous path
+                if tool_name in candidate.tool_results:
+                    prev = candidate.tool_results[tool_name]["match_score"]
+                    print(f"      {tool_name}: reusing (score={prev:.2f})")
+                    best_score = max(best_score, prev)
+                    continue
 
-            # Audio inconclusive — escalate to VLM
-            print(f"  ~ audio inconclusive ({result['match_score']:.2f}) — escalating to VLM")
-            run_vlm = True
+                tool = registry.tools.get(tool_name)
+                if not tool:
+                    print(f"      {tool_name}: NOT FOUND, skipping")
+                    continue
 
-        # ── Step 2: VLM (expensive) — assigned directly or escalated from audio ─
-        if run_vlm:
-            print(f"  → VLM analysis ...", end=" ", flush=True)
-            vlm_t0 = time.perf_counter()
-            result = call_vlm_openrouter(candidate.video_path, query)
-            vlm_secs = time.perf_counter() - vlm_t0
-            candidate.tool_results["vlm"] = result
-            total_cost += result["cost"]
-            print(f"match_score={result['match_score']:.2f}  cost=${result['cost']:.3f}  time={vlm_secs:.2f}s")
-            print(f"     analysis: {result['analysis'][:200]}")
+                print(f"      {tool_name} ...", end=" ", flush=True)
+                t0 = time.perf_counter()
+                result = tool.call(candidate.video_path, query)
+                elapsed = time.perf_counter() - t0
 
+                result["_path_index"] = path_idx
+                result["_time_seconds"] = round(elapsed, 2)
+                candidate.tool_results[tool_name] = result
+                total_cost += result["cost"]
+                best_score = max(best_score, result["match_score"])
+
+                print(f"score={result['match_score']:.2f}  cost=${result['cost']:.5f}  ({elapsed:.1f}s)")
+
+                # Print tool-specific details
+                if "reason" in result:
+                    print(f"             reason: {result['reason']}")
+                if "analysis" in result:
+                    print(f"             analysis: {result['analysis'][:150]}")
+                if "top_labels" in result:
+                    print(f"             labels: {[(e['label'], round(e['score'], 2)) for e in result['top_labels'][:3]]}")
+                if "objects_detected" in result:
+                    print(f"             objects: {result['objects_detected'][:8]}")
+
+                # Record performance
+                registry.record_performance(tool_name, query, result["match_score"])
+
+            # Early exit if confident
+            if best_score >= PATH_CONFIDENCE:
+                print(f"    ✓ best_score={best_score:.2f} >= {PATH_CONFIDENCE} — stopping ({path_idx}/{len(paths)} paths)")
+                break
+
+        # Store final score
+        candidate.confidence = best_score
         video_secs = time.perf_counter() - video_t0
-        print(f"  [video total: {video_secs:.2f}s]")
+        tools_used = list(candidate.tool_results.keys())
+        print(f"    → final_score={best_score:.2f}  tools={tools_used}  ({video_secs:.1f}s)")
 
-    print(f"[tool_executor] Running cost so far: ${total_cost:.4f}")
+    print(f"\n[tool_executor] Total cost so far: ${total_cost:.5f}")
 
     return {
-        "candidates": list(id_to_candidate.values()),
+        "candidates": candidates,
         "total_cost": total_cost,
     }
 
 
-# ── Node 4: re_ranker ────────────────────────────────────────────────────────
-
-def _fuse_score(candidate: VideoCandidate) -> float:
-    """
-    Compute a deterministic fused score from all available evidence.
-
-    Weights:
-      description-only (no tools ran): 1.0 × description_confidence
-      audio ran:   description 0.3 + audio 0.3  (+ vlm 0.4 if also ran)
-      vlm ran:     description 0.3 + vlm 0.7    (audio not run)
-      both ran:    description 0.3 + audio 0.3 + vlm 0.4
-
-    VLM contributes match_score directly (0=no match, 1=full match).
-    """
-    desc = candidate.confidence
-    audio = candidate.tool_results.get("audio")
-    vlm   = candidate.tool_results.get("vlm")
-
-    vlm_score = vlm["match_score"] if vlm else None
-    audio_score = audio["match_score"] if audio else None
-
-    if audio_score is not None and vlm_score is not None:
-        score = 0.3 * desc + 0.3 * audio_score + 0.4 * vlm_score
-    elif vlm_score is not None:
-        score = 0.3 * desc + 0.7 * vlm_score
-    elif audio_score is not None:
-        score = 0.3 * desc + 0.7 * audio_score
-    else:
-        score = desc
-
-    return round(score, 4)
-
+# ── Node 3: re_ranker ────────────────────────────────────────────────────────
 
 def re_ranker(state: AgentState) -> dict:
     """
-    Fuse description + audio + VLM scores deterministically, then ask the LLM
-    to resolve ties and apply any final reasoning, returning the top-k.
+    Rank candidates by their best tool score, with LLM tie-breaking.
     """
     candidates = state["candidates"]
     query = state["query"]
     top_k = state["top_k"]
 
-    # ── Step 1: compute fused scores ─────────────────────────────────────────
-    for c in candidates:
-        c.confidence = _fuse_score(c)
-
-    # ── Step 2: build evidence block for LLM tie-breaking ────────────────────
+    # ── Step 1: build evidence block for LLM ─────────────────────────────────
     evidence_block = []
     for c in sorted(candidates, key=lambda x: x.confidence, reverse=True):
-        parts = [f"[{c.video_id}] fused_score={c.confidence:.3f}"]
-        if "audio" in c.tool_results:
-            ar = c.tool_results["audio"]
-            parts.append(
-                f"  audio: match_score={ar['match_score']:.2f}  reason={ar['reason']}"
-            )
-        if "vlm" in c.tool_results:
-            vr = c.tool_results["vlm"]
-            parts.append(
-                f"  vlm:   match_score={vr['match_score']:.2f}  analysis={vr['analysis'][:150]}"
-            )
+        parts = [f"[{c.video_id}] best_score={c.confidence:.3f}"]
+        for tool_name, result in c.tool_results.items():
+            score_str = f"score={result['match_score']:.2f}"
+            detail = ""
+            if "reason" in result:
+                detail = f"  reason={result['reason'][:100]}"
+            elif "analysis" in result:
+                detail = f"  analysis={result['analysis'][:100]}"
+            elif "objects_detected" in result:
+                detail = f"  objects={result['objects_detected'][:5]}"
+            parts.append(f"  {tool_name}: {score_str}{detail}")
         evidence_block.append("\n".join(parts))
 
     prompt = f"""You are a video retrieval re-ranker.
 
 User query: "{query}"
 
-Each candidate has a pre-computed fused_score (0–1) combining description,
-audio, and VLM evidence. Your job:
-1. Accept the fused_score ordering unless you see a clear reason to swap adjacent
-   candidates (e.g. VLM analysis directly contradicts the query despite a high score).
-2. Prefer videos with higher VLM match_score when fused scores are close.
+Each candidate video was analyzed by tools. Each has a best_score (0–1) which is
+the highest match_score from any tool that ran. Your job:
+1. Accept the score ordering unless tool evidence clearly contradicts
+   the ranking (e.g. a tool's analysis says "no match" despite a high score).
+2. When scores are close, prefer candidates with stronger or more consistent
+   tool evidence across multiple tools.
 3. Return exactly {top_k} video IDs.
 
-Candidates (pre-sorted by fused_score):
+Candidates (pre-sorted by best_score):
 {chr(10).join(evidence_block)}
 
 Respond ONLY with valid JSON:
 {{"ranked": ["video_id_1", "video_id_2", ...]}}
 """
 
+    print(f"\n{'─'*60}")
+    print(f"[re_ranker] Ranking {len(candidates)} candidates for top {top_k}...")
+
     response = _llm.invoke(prompt)
     raw = response.content.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    raw = raw.strip()
+    print(f"[re_ranker] Raw LLM response:\n{raw[:500]}")
+
+    reranker_cost = _llm_cost(response)
+    print(f"[re_ranker] LLM call cost: ${reranker_cost:.6f}")
 
     try:
-        parsed = json.loads(raw)
+        parsed = _extract_json(raw)
         ranked_ids: list[str] = parsed["ranked"][:top_k]
         id_to_candidate = {c.video_id: c for c in candidates}
         results = [id_to_candidate[vid_id] for vid_id in ranked_ids if vid_id in id_to_candidate]
         if not results:
             raise ValueError("empty ranked list")
     except (json.JSONDecodeError, KeyError, ValueError) as e:
-        print(f"[re_ranker] LLM parse failed ({e}) — falling back to fused score order")
-        id_to_candidate = {c.video_id: c for c in candidates}
+        print(f"[re_ranker] LLM parse failed ({e}) — falling back to score order")
         results = sorted(candidates, key=lambda c: c.confidence, reverse=True)[:top_k]
 
-    print(f"\n{'─'*60}")
-    print(f"[re_ranker] Score breakdown (all candidates):")
-    print(f"  {'video_id':<22} {'desc':>6}  {'audio':>6}  {'vlm':>6}  {'fused':>6}  tools")
-    print(f"  {'─'*22} {'─'*6}  {'─'*6}  {'─'*6}  {'─'*6}  {'─'*20}")
+    # ── Display ──────────────────────────────────────────────────────────────
+    all_tool_names = sorted({t for c in candidates for t in c.tool_results})
+    header = "  ".join(f"{t:>10}" for t in all_tool_names)
+
+    print(f"\n[re_ranker] Score breakdown:")
+    print(f"  {'video_id':<22} {header}  {'best':>6}  paths")
+    print(f"  {'─'*22} {'─' * (12 * len(all_tool_names))}  {'─'*6}  {'─'*6}")
     for c in sorted(candidates, key=lambda x: x.confidence, reverse=True):
-        audio = c.tool_results.get("audio")
-        vlm   = c.tool_results.get("vlm")
-
-        # raw description score: back-calculate from state before fusion
-        # (stored in similarity_score is sim, not desc — desc was overwritten by fusion)
-        # We re-derive individual contributions for display only
-        audio_disp = f"{audio['match_score']:.2f}" if audio else "  —  "
-        vlm_disp   = f"{vlm['match_score']:.2f}" if vlm else "  —  "
-        tools_ran  = "/".join(c.tool_results.keys()) or "none"
-
-        print(f"  {c.video_id:<22} {c.similarity_score:>6.2f}  {audio_disp:>6}  {vlm_disp:>6}  {c.confidence:>6.3f}  [{tools_ran}]")
+        tool_disps = []
+        for t in all_tool_names:
+            if t in c.tool_results:
+                tool_disps.append(f"{c.tool_results[t]['match_score']:>10.2f}")
+            else:
+                tool_disps.append(f"{'—':>10}")
+        tools_str = "  ".join(tool_disps)
+        n_tools = len(c.tool_results)
+        print(f"  {c.video_id:<22} {tools_str}  {c.confidence:>6.2f}  {n_tools}")
 
     print(f"\n[re_ranker] Final top {top_k}:")
     for i, r in enumerate(results, 1):
-        print(f"  {i}. {r.video_id:<22} fused={r.confidence:.3f}")
+        print(f"  {i}. {r.video_id:<22} score={r.confidence:.3f}")
 
-    return {"results": results}
+    total_cost = state.get("total_cost", 0.0) + reranker_cost
+    print(f"\n[re_ranker] Grand total cost (all nodes + tools): ${total_cost:.6f}")
 
-
-# ── Node 5: finalize ─────────────────────────────────────────────────────────
-
-def finalize(state: AgentState) -> dict:
-    """
-    If all top-k candidates were already confident, just pick the top-k
-    by confidence score directly without touching tool results.
-    """
-    candidates = state["candidates"]
-    top_k = state["top_k"]
-
-    sorted_candidates = sorted(candidates, key=lambda c: c.confidence, reverse=True)
-    results = sorted_candidates[:top_k]
-
-    print(f"\n{'─'*60}")
-    print(f"[finalize] All top-{top_k} candidates were confident — skipping tools.")
-    print(f"[finalize] Returning top {top_k} by confidence:")
-    for i, r in enumerate(results, 1):
-        print(f"  {i}. {r.video_id:<22} confidence={r.confidence:.2f}")
-
-    return {"results": results}
+    return {"results": results, "total_cost": total_cost}
